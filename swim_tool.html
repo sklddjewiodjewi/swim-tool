@@ -191,7 +191,7 @@
 </span>
         <span class="grp" id="g-dateops"><button class="light" onclick="deleteSwim(val('swimDate'))" title="Удалить запись за эту дату">✕</button>
         <button class="light" onclick="planTomorrow()" title="Перейти к плану на завтра (дистанция или ккал, стрелки покажут, куда продлить)"><svg class="ico" viewBox="0 0 26 22" width="24" height="21" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M5 2.5h19v16H7"/><path d="M5 2.5a2 2 0 0 0-2 2v13.8a2 2 0 0 0 4 0V4.5a2 2 0 0 0-2-2z"/><path d="M10 14.5l3.4-3.6 2.6 2.1 3.6-4.6"/><path d="M19.6 8.4V5.2"/><path d="M19.6 5.2l2.7 1.1-2.7 1.1z" fill="currentColor"/><path d="M10 16.2h11"/></svg></button></span>
-        <button id="createBtn" onclick="createRecord()" title="Записать: без этого черновик в историю не попадает">✅ Записать</button>
+        <button id="createBtn" onclick="createRecord()" title="Записать в общую историю: без этого ничего не сохраняется">✅ Записать</button>
         <button id="doneBtn" onclick="markDone(val('swimDate'))" title="Выполнено: план становится заплывом (время и точки можно поправить)" style="display:none">✅ Выполнено</button>
         <span id="planBox"><span title="План: целевая дистанция, км">🎯</span>
             <input type="number" id="targetKm" min="0.1" step="0.1" style="width: 65px;" oninput="planBy='km'; onEdit()" title="Целевая дистанция, км (с рысканьем)"> км
@@ -377,7 +377,7 @@ function saveState() {
     if (restoring) return;
     lsSet(STORE_STATE, {
         location: val('locationSelect'), depth: num('swimDepth'), rysk: num('ryskPct'), timeH: num('timeH'),
-        weight: num('weight'), water: val('water'), seaSide, points: points.map(p => [p.lat, p.lng]),
+        weight: num('weight'), water: val('water'), seaSide, // точки не храним — маршрут только в общей истории
         targetKm: num('targetKm'), targetKcal: num('targetKcal'), planBy,
         split: splitPx, showOsm, startTime: val('startTime'), endTime: val('endTime'),
         view: { c: [map.getCenter().lat, map.getCenter().lng], z: map.getZoom() } // масштаб и положение карты
@@ -1657,7 +1657,6 @@ function createRecord() {
     if (!lastResult) { alert('Нет данных для записи: поставьте старт и разворот, укажите время и вес.'); return; }
     const plan = date > todayStr();
     setHistory(getHistory().concat([recordFromForm(date, plan)]));
-    setDraft(date, null);
     lastSavedAt = new Date();
     log('create', { date, plan, km: r3(lastResult.distanceKm) });
     updateSwimRoute();
@@ -1688,7 +1687,7 @@ function updateRecordUI() {
     $('keyBtn').style.display = needKey ? '' : 'none';
     const st = $('saveStatus');
     st.classList.toggle('draft', !rec);
-    if (!rec) st.innerText = '✏️ черновик — не сохранено';
+    if (!rec) st.innerText = '✏️ не записано — ✅ Записать';
     else if (lastSavedAt) st.innerText = `💾 ${fmtDate(rec.date)} ${String(lastSavedAt.getHours()).padStart(2,'0')}:${String(lastSavedAt.getMinutes()).padStart(2,'0')}`;
     else st.innerText = `💾 ${fmtDate(rec.date)}`;
     if (histErr) st.innerText += ' ⚠️';
@@ -1754,15 +1753,12 @@ function applyRecord(rec, fit, asTemplate) {
 // Клик по строке = ОТКРЫТЬ запись этой даты (как смена 📅), ничего не перезаписывается.
 // Копирование — только кнопкой ⧉ в строке; в существующую запись — с подтверждением (единственное место перезаписи).
 // openDate — дата, чьи значения сейчас в форме: автосохранение пишет ТОЛЬКО в неё.
-// Уходя с даты: есть запись и несохранённые правки — сохраняем сразу; записи нет — черновик запоминается за датой.
-const STORE_DRAFTS = 'swim.drafts.v1';
+// Уходя с даты: есть запись и несохранённые правки — сохраняем сразу. Записи нет — ничего не хранится (версия одна — общая).
+// Дата без записи открывается по последнему ФАКТУ до неё из общей истории (только в форме, не сохраняется); фактов нет — пустая карта.
 let openDate = null, savePending = false;
-const getDrafts = () => lsGet(STORE_DRAFTS, {});
-function setDraft(date, snap) {
-    const d = getDrafts(), cut = shiftDate(todayStr(), -60);
-    if (snap) d[date] = snap; else delete d[date];
-    Object.keys(d).forEach(k => { if (k < cut) delete d[k]; });
-    lsSet(STORE_DRAFTS, d);
+try { localStorage.removeItem('swim.drafts.v1'); } catch (e) {} // черновики старой версии — убрать
+function prevFact(list, date) {
+    return list.filter(r => !r.plan && r.date < date).sort((a, b) => b.date.localeCompare(a.date))[0] || null;
 }
 function formSnap() {
     return { location: val('locationSelect'), depth: num('swimDepth'), rysk: num('ryskPct'), hours: num('timeH'),
@@ -1772,20 +1768,20 @@ function formSnap() {
 function leaveDate() {
     const d = openDate; if (!d) return;
     clearTimeout(saveTimer);
-    if (getHistory().some(r => r.date === d)) { if (savePending) autoSave(); }
-    else if (points.length) setDraft(d, formSnap());
+    if (getHistory().some(r => r.date === d) && savePending) autoSave();
 }
 function openDateIn(date) {
     openDate = date;
     planWarnText = ''; pendingAdjust = null; lastSavedAt = null;
-    const rec = getHistory().find(r => r.date === date), dr = !rec && getDrafts()[date];
-    log('date-change', { date, hasRecord: !!rec, draft: !!dr });
-    if (!applyRecord(rec || dr || null, true)) { feel = { actual: null, at: null }; $('feelVis').value = ''; }
-    if (dr) { feel = { actual: null, at: null }; $('feelVis').value = ''; }
+    const h = getHistory(), rec = h.find(r => r.date === date), tpl = !rec && prevFact(h, date);
+    log('date-change', { date, hasRecord: !!rec, from: tpl ? tpl.date : null });
+    if (rec) applyRecord(rec, true);
+    else { feel = { actual: null, at: null }; $('feelVis').value = '';
+           if (tpl) applyRecord(tpl, true, true); else if (points.length) { pushUndo(); removeAllMarkers(); } }
     updateSwimRoute();
     feelRefresh();
     renderHistory();
-    return !!(rec || dr);
+    return !!rec;
 }
 function loadSwim(date) {
     if (date === openDate) return;
@@ -1793,7 +1789,7 @@ function loadSwim(date) {
     $('swimDate').value = date;
     openDateIn(date);
 }
-// Смена даты в 📅 — то же самое: открыть запись или черновик этой даты
+// Смена даты в 📅 — то же самое: открыть запись этой даты (нет — форма по последнему факту до неё)
 function onDateChange() {
     const d = val('swimDate') || todayStr();
     if (d === openDate) return;
@@ -2088,7 +2084,7 @@ function syncClarityLoc() {
     }
 })();
 
-// закрытие/обновление страницы: несохранённые правки — сразу в запись, черновик — за датой
+// закрытие/обновление страницы: несохранённые правки — сразу в запись (без записи — ничего не хранится)
 window.addEventListener('pagehide', () => { try { leaveDate(); } catch (e) {} });
 
 // ================= СПЛИТТЕР =================
@@ -2206,8 +2202,8 @@ function applyRemote(list) {
     if (savePending) return;
     const rec = list.find(r => r.date === openDate), oldRec = JSON.parse(before).find(r => r.date === openDate);
     if (rec && JSON.stringify(rec) !== JSON.stringify(oldRec)) { openDateIn(openDate); return; }
-    if (!rec && !points.length) { // пустое устройство: черновик по последнему факту
-        const lastFact = list.filter(r => !r.plan && r.date < todayStr())[0];
+    if (!rec && !points.length) { // дата без записи, карта пуста: форма по последнему факту до неё
+        const lastFact = prevFact(list, openDate || todayStr());
         if (lastFact) { applyRecord(lastFact, true, true); updateSwimRoute(); }
     }
 }
@@ -2251,7 +2247,7 @@ function mPanel(id) {
 })();
 
 // ================= СТАРТ =================
-// Сегодня есть запись — открыть её. Нет — черновик по последнему ФАКТУ (не по плану). Нет фактов — по прошлому состоянию.
+// Сегодня есть запись — открыть её. Нет — форма по последнему ФАКТУ (не по плану) из общей истории. Точки из браузера не берутся.
 (function init() {
     renderResortSelect();
     const today = todayStr();
@@ -2266,9 +2262,7 @@ function mPanel(id) {
     const lastFact = hist.filter(r => !r.plan && r.date < today).sort((a, b) => b.date.localeCompare(a.date))[0];
     const fit = !(s && s.view);
     openDate = today;
-    const draftToday = !recToday && getDrafts()[today];
     if (recToday) applyRecord(recToday, fit);
-    else if (draftToday) applyRecord(draftToday, fit, true);
     else if (lastFact) applyRecord(lastFact, fit, true);
     else if (s) {
         restoring = true;
@@ -2281,11 +2275,10 @@ function mPanel(id) {
         if (s.seaSide) seaSide = s.seaSide;
         if (s.startTime) $('startTime').value = s.startTime;
         if (s.endTime) $('endTime').value = s.endTime;
-        setRoute(s.points, fit);
-        restoring = false;
+        restoring = false; // точки из браузера не берём — маршрут только из общей истории
     }
     if (s && s.view) map.setView(s.view.c, s.view.z);
-    log('open', { date: today, from: recToday ? 'today' : draftToday ? 'draft' : lastFact ? 'last-fact ' + lastFact.date : s ? 'state' : 'empty',
+    log('open', { date: today, from: recToday ? 'today' : lastFact ? 'last-fact ' + lastFact.date : s ? 'state' : 'empty',
                   pts: points.length, hist: hist.length });
     renderResortSelect(); prevResort = val('locationSelect');
     updateSwimRoute();
