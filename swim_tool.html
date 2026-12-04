@@ -66,6 +66,8 @@
         #saveStatus.draft { color: #e65100; font-weight: bold; }
         #createBtn { background: #2e7d32; }
         #createBtn.plan { background: #6a1b9a; }
+        #doneBtn { background: #2e7d32; }
+        #keyBtn { background: #f57c00; padding: 2px 8px; align-self: center; }
         /* значок прозрачности (клик — страница прозрачности) */
         /* группа погоды ближайшего окна (из «Прозрачности»): клик — страница прозрачности */
         #wxGroup { display: inline-flex; flex-wrap: wrap; gap: 4px; cursor: pointer; }
@@ -190,6 +192,7 @@
         <span class="grp" id="g-dateops"><button class="light" onclick="deleteSwim(val('swimDate'))" title="Удалить запись за эту дату">✕</button>
         <button class="light" onclick="planTomorrow()" title="Перейти к плану на завтра (дистанция или ккал, стрелки покажут, куда продлить)"><svg class="ico" viewBox="0 0 26 22" width="24" height="21" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M5 2.5h19v16H7"/><path d="M5 2.5a2 2 0 0 0-2 2v13.8a2 2 0 0 0 4 0V4.5a2 2 0 0 0-2-2z"/><path d="M10 14.5l3.4-3.6 2.6 2.1 3.6-4.6"/><path d="M19.6 8.4V5.2"/><path d="M19.6 5.2l2.7 1.1-2.7 1.1z" fill="currentColor"/><path d="M10 16.2h11"/></svg></button></span>
         <button id="createBtn" onclick="createRecord()" title="Записать: без этого черновик в историю не попадает">✅ Записать</button>
+        <button id="doneBtn" onclick="markDone(val('swimDate'))" title="Выполнено: план становится заплывом (время и точки можно поправить)" style="display:none">✅ Выполнено</button>
         <span id="planBox"><span title="План: целевая дистанция, км">🎯</span>
             <input type="number" id="targetKm" min="0.1" step="0.1" style="width: 65px;" oninput="planBy='km'; onEdit()" title="Целевая дистанция, км (с рысканьем)"> км
             <span title="План: целевая энергия, ккал">🔥</span>
@@ -217,6 +220,7 @@
         <span class="minor" title="Потеря веса (жир + жидкость + гликоген), кг">📉 <b id="total-loss-res">--</b></span>
         <span id="wx-res" title="Ветер и течение: поправка цены километра">🌬 <b id="wx-val">--</b></span>
         <span id="saveStatus" title="Состояние записи за дату в 📅"></span>
+        <button id="keyBtn" onclick="if (askKey(true)) loadHistory()" title="Ключ GitHub для общей истории: ввести / заменить" style="display:none">🔑 Ключ</button>
     </div>
 </div>
 
@@ -352,7 +356,7 @@ const STORE_HIST  = 'swim.history.v1';  // старая версия: истор
 const STORE_COAST = 'swim.coast.v1';    // кэш береговой линии OSM
 
 function lsGet(key, def) { try { const v = localStorage.getItem(key); return v ? JSON.parse(v) : def; } catch (e) { return def; } }
-function lsSet(key, v) { try { localStorage.setItem(key, JSON.stringify(v)); } catch (e) {} }
+function lsSet(key, v) { try { localStorage.setItem(key, JSON.stringify(v)); return true; } catch (e) { return false; } }
 function todayStr() {
     const d = new Date();
     return `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}-${String(d.getDate()).padStart(2,'0')}`;
@@ -586,15 +590,55 @@ function flipSea() { seaSide = -seaSide; onEdit(); }
 
 // ================= БЕРЕГ ИЗ OSM =================
 // natural=coastline: по соглашению OSM вода всегда СПРАВА по направлению линии.
-const OVERPASS = ['https://overpass-api.de/api/interpreter', 'https://overpass.kumi.systems/api/interpreter'];
+const OVERPASS = ['https://overpass-api.de/api/interpreter', 'https://overpass.kumi.systems/api/interpreter',
+                  'https://overpass.private.coffee/api/interpreter'];
 const COAST_PAD_DEG = 0.03;  // запас вокруг точек при запросе (~3 км)
-let coast = lsGet(STORE_COAST, null); // {bbox:[s,w,n,e], chains:[[[lat,lng],...],...]}
-let coastState = 'idle';              // idle | loading | ok | fail
-let coastFailBox = null;              // bbox, для которого запрос не удался (не долбим повторно)
+const COAST_TIMEOUT_MS = 15000;   // сервер молчит дольше — к следующему
+const COAST_RETRY_MS = 2 * 60000; // не удалось — повторить через 2 мин (и при каждом переносе точек)
+const COAST_MAX_AREAS = 8;        // сколько кусков берега хранить в браузере (разные места)
+// Берег хранится кусками для нескольких мест: [{bbox:[s,w,n,e], chains:[[[lat,lng],...],...]}, ...].
+// Плюс запасной файл с сайта data/coast.json (Нячанг, Фукуок) — если серверы Overpass недоступны.
+let coastAreas = (() => { const c = lsGet(STORE_COAST, null); return Array.isArray(c) ? c : (c && c.bbox ? [c] : []); })();
+let coastStatic = [];             // из data/coast.json
+let coastStaticState = 'idle';    // idle | loading | done
+let coast = null;                 // кусок, покрывающий текущие точки (по нему строится трек)
+let coastState = 'idle';          // idle | loading | ok | fail
+let coastFailBox = null;          // bbox, для которого запрос не удался (повтор — по таймеру)
+let coastRetryTimer = null;
 
 const COAST_EDGE_DEG = 0.01; // ~1 км: точка ближе к краю загруженного берега — догрузить заранее
 function boxCovers(b, pts, inset = 0) {
     return b && pts.every(p => p.lat > b[0] + inset && p.lat < b[2] - inset && p.lng > b[1] + inset && p.lng < b[3] - inset);
+}
+// Выбрать кусок берега под точки: сначала с запасом от края, потом любой покрывающий; из подходящих — самый маленький
+function pickCoast(inset) {
+    const all = coastAreas.concat(coastStatic).filter(a => a && a.chains && a.chains.length && boxCovers(a.bbox, points, inset));
+    const size = a => (a.bbox[2] - a.bbox[0]) * (a.bbox[3] - a.bbox[1]);
+    all.sort((a, b) => size(a) - size(b));
+    return all[0] || null;
+}
+function selectCoast() {
+    if (points.length < 2) return coast;
+    const c = pickCoast(COAST_EDGE_DEG) || pickCoast(0);
+    if (c) coast = c;
+    return c;
+}
+function saveCoastArea(a) {
+    coastAreas = coastAreas.filter(x => !(x.bbox[0] >= a.bbox[0] && x.bbox[1] >= a.bbox[1] && x.bbox[2] <= a.bbox[2] && x.bbox[3] <= a.bbox[3]));
+    coastAreas.unshift(a);
+    while (coastAreas.length > COAST_MAX_AREAS) coastAreas.pop();
+    while (coastAreas.length && !lsSet(STORE_COAST, coastAreas)) coastAreas.pop(); // не влезло в браузер — выкинуть старые
+}
+async function loadCoastStatic() {
+    if (coastStaticState !== 'idle') return;
+    coastStaticState = 'loading';
+    try {
+        const r = await fetch('data/coast.json', { cache: 'force-cache' });
+        if (r.ok) { const j = await r.json(); if (Array.isArray(j)) coastStatic = j; }
+        log('coast-static', { areas: coastStatic.length });
+    } catch (e) { log('coast-static-error', { msg: String(e).slice(0, 200) }); }
+    coastStaticState = 'done';
+    if (coastState !== 'ok' && selectCoast()) { drawOsm(); updateSwimRoute(); }
 }
 
 // Склеить куски береговой линии в непрерывные цепочки
@@ -622,9 +666,11 @@ function stitchWays(ways) {
 
 async function ensureCoast() {
     if (points.length < 2 || coastState === 'loading') return;
+    loadCoastStatic();
     // с запасом от края: у края данные берега обрываются, точка «упрётся» в конец линии
-    if (boxCovers(coast && coast.bbox, points, COAST_EDGE_DEG)) { coastState = 'ok'; return; }
-    if (boxCovers(coastFailBox, points)) return;
+    const have = pickCoast(COAST_EDGE_DEG);
+    if (have) { coast = have; coastState = 'ok'; return; }
+    if (boxCovers(coastFailBox, points)) return; // недавно не удалось — ждём повтора по таймеру
     const lats = points.map(p => p.lat), lngs = points.map(p => p.lng);
     const bbox = [Math.min(...lats) - COAST_PAD_DEG, Math.min(...lngs) - COAST_PAD_DEG,
                   Math.max(...lats) + COAST_PAD_DEG, Math.max(...lngs) + COAST_PAD_DEG];
@@ -633,17 +679,18 @@ async function ensureCoast() {
     log('coast-request', { bbox: bbox.map(v => +v.toFixed(4)) });
     updateHint();
     for (const url of OVERPASS) {
+        const ac = new AbortController(), tm = setTimeout(() => ac.abort(), COAST_TIMEOUT_MS);
         try {
-            const resp = await fetch(url, { method: 'POST', body: 'data=' + encodeURIComponent(q),
+            const resp = await fetch(url, { method: 'POST', body: 'data=' + encodeURIComponent(q), signal: ac.signal,
                 headers: { 'Content-Type': 'application/x-www-form-urlencoded' } });
             if (!resp.ok) { log('coast-http', { url, status: resp.status }); continue; }
-            const js = await resp.json();
+            const js = await resp.json(); // вместо JSON страница ошибки — уйдёт в catch, к следующему серверу
             const ways = (js.elements || []).filter(e => e.geometry).map(e => e.geometry.map(g => [g.lat, g.lon]));
             if (!ways.length) { log('coast-empty', { url }); break; } // берега в этой области нет
-            coast = { bbox, chains: stitchWays(ways) };
-            lsSet(STORE_COAST, coast);
-            coastState = 'ok';
-            log('coast-ok', { url, ways: ways.length, chains: coast.chains.length });
+            const area = { bbox, chains: stitchWays(ways) };
+            saveCoastArea(area);
+            coast = area; coastState = 'ok'; coastFailBox = null;
+            log('coast-ok', { url, ways: ways.length, chains: area.chains.length, areas: coastAreas.length });
             drawOsm();
             const before = currentDistanceKm;
             updateSwimRoute();
@@ -651,11 +698,14 @@ async function ensureCoast() {
             if (pendingAdjust != null) { const i = pendingAdjust; pendingAdjust = null; adjustToTarget(i, true); }
             return;
         } catch (e) { log('coast-fetch-error', { url, msg: String(e).slice(0, 200) }); }
+        finally { clearTimeout(tm); }
     }
     coastState = 'fail';
     coastFailBox = bbox;
     pendingAdjust = null;
-    log('coast-fail', {});
+    log('coast-fail', { fallback: !!pickCoast(0) });
+    clearTimeout(coastRetryTimer);
+    coastRetryTimer = setTimeout(() => { coastFailBox = null; coastState = 'idle'; if (points.length >= 2) updateSwimRoute(); }, COAST_RETRY_MS);
     updateSwimRoute();
 }
 
@@ -940,7 +990,8 @@ function updateSwimRoute() {
     let t = null;
     lastGeom = null;
     // старый кусок берега используем, пока новый грузится (если точки ещё внутри него)
-    if (coastState !== 'fail' && boxCovers(coast && coast.bbox, points)) t = buildCoastTrack(depth);
+    // кусок берега под точки (сохранённый или запасной) — даже если загрузка нового не удалась
+    if (selectCoast()) t = buildCoastTrack(depth);
     trackModel = t ? 'coast' : 'line';
     if (!t) t = buildLineTrack(depth);
     trackLegs = t.legs; trackSeaRight = t.seaRight;
@@ -1632,6 +1683,9 @@ function updateRecordUI() {
     btn.style.display = rec ? 'none' : '';
     btn.innerHTML = date > todayStr() ? PLAN_ICON + ' Запланировать' : '✅ Записать';
     btn.classList.toggle('plan', date > todayStr());
+    $('doneBtn').style.display = rec && rec.plan && date <= todayStr() ? '' : 'none';
+    let needKey = false; try { needKey = !ghKey || /ключ/.test(histErr); } catch (e) {} // до объявления ghKey — пропустить
+    $('keyBtn').style.display = needKey ? '' : 'none';
     const st = $('saveStatus');
     st.classList.toggle('draft', !rec);
     if (!rec) st.innerText = '✏️ черновик — не сохранено';
@@ -2086,7 +2140,7 @@ function askKey(force) {
     const k = prompt('Ключ GitHub для общей истории (fine-grained token: репозиторий swim-data, Contents — Read and write).\n'
         + 'Вводится один раз на этом устройстве и хранится только в этом браузере.', '');
     if (k === null || !k.trim()) return !!ghKey;
-    ghKey = k.trim(); lsSet(STORE_KEY, { token: ghKey });
+    ghKey = k.trim(); lsSet(STORE_KEY, { token: ghKey }); updateRecordUI();
     return true;
 }
 const b64enc = s => { const b = new TextEncoder().encode(s); let r = ''; for (let i = 0; i < b.length; i += 0x8000) r += String.fromCharCode.apply(null, b.subarray(i, i + 0x8000)); return btoa(r); };
@@ -2103,7 +2157,7 @@ async function ghdGet() { // → { list, sha }
     return { list: j.content ? JSON.parse(b64dec(j.content)) : [], sha: j.sha };
 }
 async function histFetch(ops) { // → общая история (после применения ops)
-    if (!askKey()) throw new Error('нет ключа GitHub — клик здесь, чтобы ввести');
+    if (!askKey()) throw new Error('нет ключа GitHub — нажмите 🔑');
     for (let attempt = 0; ; attempt++) {
         const { list, sha } = await ghdGet();
         if (!ops) return list;
@@ -2175,7 +2229,7 @@ function mPanel(id) {
     const sheet = mk('div', 'mSheet');
     const btn = (txt, title, fn) => { const b = mk('button', null, 'light'); b.textContent = txt; b.title = title; b.onclick = fn; return b; };
     const r1 = row('g-date', 'g-time', 'g-dur');
-    const r2 = row('g-feel', 'createBtn', 'planBox');
+    const r2 = row('g-feel', 'createBtn', 'doneBtn', 'planBox');
     const sp = mk('span'); sp.style.marginLeft = 'auto'; r2.appendChild(sp);
     r2.appendChild(btn('⚙️', 'Настройки: курорт, глубина, рысканье, вес, вода, инструменты', () => mPanel('mSet')));
     r2.appendChild(btn('📋', 'История заплывов', () => mPanel('history')));
@@ -2239,7 +2293,7 @@ function mPanel(id) {
     drawOsm();
     syncClarityLoc(); // грузит фрейм прозрачности с курортом заплыва
     feelRefresh();
-    // ⚠️ у 💾 из-за ключа — клик: ввести ключ заново
+    // ⚠️ у 💾 из-за ключа — клик: ввести ключ заново (то же, что кнопка 🔑)
     $('saveStatus').addEventListener('click', () => { if (/ключ/.test(histErr) && askKey(true)) loadHistory(); });
     loadHistory(); // общая история (swim-data)
 })();

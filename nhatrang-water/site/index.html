@@ -92,6 +92,10 @@ table{border-collapse:collapse;width:100%;font-size:.9rem}
 #days{min-width:640px;font-size:.85rem}
 #days th,#days td{padding:6px 7px}
 #days th{white-space:normal;line-height:1.2;vertical-align:bottom}
+/* таблица дней: своя прокрутка, шапка закреплена */
+#daysWrap{max-height:80vh;overflow:auto}
+#days thead th{position:sticky;top:0;z-index:2;background:var(--panel);box-shadow:inset 0 -1px var(--line)}
+#days thead th.prim{background-image:linear-gradient(color-mix(in srgb,var(--shallow) 12%,transparent),color-mix(in srgb,var(--shallow) 12%,transparent))}
 #strats{min-width:760px}
 th,td{padding:8px 10px;text-align:left;border-bottom:1px solid var(--line);vertical-align:top}
 th{font-weight:600;color:var(--muted);white-space:nowrap}
@@ -158,7 +162,7 @@ details p,details li{font-size:.92rem;max-width:72ch}
 
   <section>
     <h2>По дням</h2>
-    <div class="tablewrap"><table id="days"><thead id="daysHead"></thead><tbody id="daysBody"></tbody></table></div>
+    <div class="tablewrap" id="daysWrap"><table id="days"><thead id="daysHead"></thead><tbody id="daysBody"></tbody></table></div>
     <p class="hint">Факт — видимость в метрах (<b>3,5</b>) или отклонение от основного прогноза (<b>+1</b>, <b>−2</b>), отдельно за утро и вечер. Пусто — удалить. Под прогнозом стратегии — её ошибка: плюс значит завысила. * — прогноз задним числом по фактической погоде. Прилив: ↑ прилив, ↓ отлив, число — уровень моря в конце окна относительно среднего. Волна — максимум с полудня накануне до конца окна, ветер и температура — средние по окну, УФ — максимум. ↘ — ветер с моря.</p>
   </section>
 
@@ -673,7 +677,7 @@ function renderDays(P,bt){
     WINS.forEach((w,wi)=>{
       const o=obsFor(ds,w.id), f=s&&s.h?featW(s,w):{}, x=s&&s.h?wx(s,w):{};
       const tr=document.createElement("tr");
-      tr.className=[future?"is-future":"", "w-"+w.id].join(" ");
+      tr.className=[future?"is-future":"", "w-"+w.id].join(" "); tr.dataset.date=ds;
       const cells=A.map(st=>{
         const v=s&&s.p?s.p[pk(st.id,w.id)]:null;
         let e=""; if(v!=null&&o){ const d=v-o.actual; e=`<span class="e ${Math.abs(d)<=Math.max(0.5,o.actual*0.3)?"good":"bad"}">${sgn(d)}</span>`; }
@@ -698,6 +702,18 @@ function renderDays(P,bt){
       tb.appendChild(tr);
     });
   }
+  scrollDaysToTomorrow(today);
+}
+// Один раз при открытии: таблица начинается с завтра (дальние дни прогноза — выше, прокруткой вверх)
+let daysScrolled=false;
+function scrollDaysToTomorrow(today){
+  if(daysScrolled) return;
+  const d=new Date(today+"T12:00:00"); d.setDate(d.getDate()+1);
+  const tm=d.getFullYear()+"-"+String(d.getMonth()+1).padStart(2,"0")+"-"+String(d.getDate()).padStart(2,"0");
+  const rows=[...$("daysBody").rows], tr=rows.find(r=>r.dataset.date===tm)||rows.find(r=>r.dataset.date<=tm);
+  if(!tr) return;
+  $("daysWrap").scrollTop=tr.offsetTop-$("daysHead").offsetHeight;
+  daysScrolled=true;
 }
 function cellM(x){ if(!x||!x.n) return `<span class="hint">—</span>`; return `${fmt(x.abs/x.n)} / ${sgn(x.err/x.n)} / ${x.n}`; }
 function renderStrats(P,M){
